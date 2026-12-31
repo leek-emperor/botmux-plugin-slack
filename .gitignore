@@ -1,0 +1,14 @@
+node_modules/
+dist/
+.dist-next-*
+.dist-previous-*
+coverage/
+.env
+.env.*
+!.env.example
+.botmux/
+test-output/
+tmp/
+*.log
+*.tgz
+.DS_Store

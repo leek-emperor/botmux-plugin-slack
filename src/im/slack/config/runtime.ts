@@ -1,0 +1,71 @@
+import { dirname } from 'node:path';
+import { atomicWriteFileSync } from '../../../shared/atomic-write.js';
+import { ensureSlackPrivateDirectory, readSlackPrivateText } from './discovery.js';
+import {
+  fleetProcessIdentityRuntime,
+  inspectFleetProcess,
+  type FleetProcessIdentityRuntime,
+} from '../../../shared/process-identity.js';
+
+export interface SlackRuntimeRecord {
+  version: 1;
+  configId: string;
+  pid: number;
+  processStart: string;
+  pidNamespace?: string;
+  supervised: boolean;
+  phase: 'starting' | 'connected' | 'reconnecting' | 'stopping' | 'stopped' | 'failed';
+  updatedAt: string;
+  reason?: string;
+  settingsFingerprint?: string;
+}
+
+function validSettingsFingerprint(value: unknown): boolean {
+  return value === undefined || (typeof value === 'string' && /^[a-f0-9]{64}$/.test(value));
+}
+
+export function readSlackRuntime(file: string, root?: string): SlackRuntimeRecord | undefined {
+  try {
+    const text = readSlackPrivateText(file, root);
+    if (text === undefined) return undefined;
+    const value = JSON.parse(text) as SlackRuntimeRecord;
+    if (
+      value.version !== 1
+      || !/^[a-f0-9]{64}$/.test(value.configId)
+      || !Number.isInteger(value.pid)
+      || value.pid <= 1
+      || !value.processStart
+      || !['starting', 'connected', 'reconnecting', 'stopping', 'stopped', 'failed'].includes(value.phase)
+      || typeof value.supervised !== 'boolean'
+      || !Number.isFinite(Date.parse(value.updatedAt))
+      || !validSettingsFingerprint(value.settingsFingerprint)
+    ) {
+      throw new Error();
+    }
+    return value;
+  } catch {
+    throw new Error('slack_runtime_unavailable');
+  }
+}
+
+export function writeSlackRuntime(file: string, record: SlackRuntimeRecord, root?: string): void {
+  if (!validSettingsFingerprint(record.settingsFingerprint)) {
+    throw new Error('slack_runtime_unavailable');
+  }
+  ensureSlackPrivateDirectory(dirname(file), root);
+  atomicWriteFileSync(file, JSON.stringify(record), { mode: 0o600, durable: true, followTargetSymlink: false });
+}
+
+export function inspectSlackRuntime(
+  record: SlackRuntimeRecord,
+  runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
+) {
+  return inspectFleetProcess(
+    record.pid,
+    record.processStart,
+    record.pidNamespace,
+    command => /(?:^|[\s\\/])slack(?:\s|$)/.test(command)
+      || (/(?:^|[\s\\/])runner\.(?:js|ts)(?:\s|$)/.test(command) && /(?:^|\s)gateway(?:\s|$)/.test(command)),
+    runtime,
+  );
+}

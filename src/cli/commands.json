@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "commands": [
+    {
+      "name": "slack",
+      "description": "Manage Slack Socket Mode connections, pairing, status, logs, and identity"
+    },
+    {
+      "name": "slack-plugin",
+      "description": "Manage the Slack IM channel plugin connections and service lifecycle"
+    }
+  ]
+}

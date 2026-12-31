@@ -1,0 +1,83 @@
+{
+  "name": "botmux-plugin-slack",
+  "version": "0.1.0",
+  "description": "Slack Socket Mode IM channel plugin for Botmux with isolated per-connection gateways, thread sessions, and dedicated native cores",
+  "type": "module",
+  "packageManager": "bun@1.5.0",
+  "keywords": [
+    "botmux-plugin",
+    "botmux",
+    "slack",
+    "socket-mode",
+    "im",
+    "channel",
+    "messaging"
+  ],
+  "homepage": "https://github.com/leek-emperor/botmux-plugin-slack#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leek-emperor/botmux-plugin-slack.git"
+  },
+  "bugs": {
+    "url": "https://github.com/leek-emperor/botmux-plugin-slack/issues"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "files": [
+    "dist/",
+    "docs/",
+    "README.md",
+    "LICENSE",
+    "plugin.json"
+  ],
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public"
+  },
+  "botmux": {
+    "schemaVersion": 1,
+    "id": "slack",
+    "displayName": "Slack",
+    "description": "Slack Socket Mode IM channel with per-connection gateways, thread-scoped sessions, isolated native cores, and host-admin connection management",
+    "service": {
+      "mode": "auto",
+      "hostAdminOnly": true,
+      "maxBodyBytes": 65536,
+      "nativeGateway": 1
+    },
+    "dashboard": {
+      "summary": 1
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "bun run scripts/build.ts",
+    "validate": "bun run scripts/validate.ts",
+    "test:unit": "bun test test",
+    "test:browser": "bun run test/dashboard-slack-layout.e2e.ts",
+    "test:integration": "bun run scripts/test-integration.mjs",
+    "test:integration:tarball": "bun run scripts/test-integration.mjs --tarball",
+    "test:release": "export BOTMUX_REQUIRE_CORE_INTEGRATION=1; bun run typecheck && bun run build && bun run validate && bun run test:unit && bun run test:browser && bun run test:integration:tarball",
+    "test": "bun run typecheck && bun run build && bun run validate && bun run test:unit && bun run test:integration",
+    "prepublishOnly": "bun run test"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@botmux-ai/native-gateway-sdk": "3.98.0",
+    "@types/bun": "^1.5.0",
+    "@types/node": "^22.19.19",
+    "@types/react": "^19.2.17",
+    "@types/react-dom": "^19.2.3",
+    "@types/react-test-renderer": "^19.1.0",
+    "@types/ws": "^8.18.1",
+    "react": "^19.2.7",
+    "react-dom": "^19.2.7",
+    "react-test-renderer": "^19.2.7",
+    "tsx": "^4.20.5",
+    "typescript": "^5.9.3",
+    "ws": "^8.19.0",
+    "zod": "^3.23.0"
+  }
+}

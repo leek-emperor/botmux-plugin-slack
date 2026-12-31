@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "slack",
+  "displayName": "Slack",
+  "package": "botmux-plugin-slack",
+  "description": "Slack Socket Mode IM channel with per-connection gateways, thread-scoped sessions, isolated native cores, and host-admin connection management",
+  "categories": [
+    "integration",
+    "messaging"
+  ],
+  "compatibility": {
+    "nativeGatewayProtocol": 1
+  },
+  "dashboard": {
+    "summary": 1
+  },
+  "source": {
+    "repository": "https://github.com/leek-emperor/botmux-plugin-slack",
+    "license": "MIT"
+  }
+}
