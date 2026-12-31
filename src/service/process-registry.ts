@@ -102,8 +102,7 @@ const failure = (reason: string): SlackLifecycleOutcome => ({
 });
 
 const defaultSleep = (ms: number) => new Promise<void>(resolve => {
-  const timer = setTimeout(resolve, ms);
-  timer.unref?.();
+  setTimeout(resolve, ms);
 });
 
 const defaultSchedule = (callback: () => void, delayMs: number) => {

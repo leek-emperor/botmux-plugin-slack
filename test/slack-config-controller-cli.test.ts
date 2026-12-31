@@ -359,6 +359,10 @@ describe('Slack credentials, port range allocation, Controller HTTP API, Setup C
       const id = slackConfigId(file);
       const botRoot = join(file, '..');
       let denySignal = false;
+      const mockAlive = (pid: number): boolean => {
+        if (nativeGatewayProcessRuntime.isZombie(pid)) return false;
+        try { process.kill(pid, 0); return true; } catch { return false; }
+      };
       const registry = new SlackProcessRegistry({
         root,
         runnerFile: sleeper,
@@ -387,15 +391,10 @@ describe('Slack credentials, port range allocation, Controller HTTP API, Setup C
         },
         runtime: {
           ...nativeGatewayProcessRuntime,
-          readIdentity: pid => {
-            try { process.kill(pid, 0); return 'birth-p23'; } catch { return undefined; }
-          },
-          readCommandLine: pid => {
-            try { process.kill(pid, 0); return 'node sleeper.mjs'; } catch { return undefined; }
-          },
-          pidExists: pid => {
-            try { process.kill(pid, 0); return true; } catch { return false; }
-          },
+          readIdentity: pid => (mockAlive(pid) ? 'birth-p23' : undefined),
+          readCommandLine: pid => (mockAlive(pid) ? 'node sleeper.mjs' : undefined),
+          readPidNamespace: () => undefined,
+          pidExists: pid => mockAlive(pid),
           sendSignal: (pid, sig) => {
             if (denySignal) throw Object.assign(new Error('fixture EPERM'), { code: 'EPERM' });
             process.kill(pid, sig);
@@ -440,6 +439,10 @@ describe('Slack credentials, port range allocation, Controller HTTP API, Setup C
         const sleeper = ${JSON.stringify(sleeper)};
         let pid = 0;
         let deny = false;
+        const alive = (targetPid: number): boolean => {
+          if (nativeGatewayProcessRuntime.isZombie(targetPid)) return false;
+          try { process.kill(targetPid, 0); return true; } catch { return false; }
+        };
         const reg = new SlackProcessRegistry({
           root,
           runnerFile: sleeper,
@@ -457,15 +460,10 @@ describe('Slack credentials, port range allocation, Controller HTTP API, Setup C
           },
           runtime: {
             ...nativeGatewayProcessRuntime,
-            readIdentity: targetPid => {
-              try { process.kill(targetPid, 0); return 'node-strict-birth'; } catch { return undefined; }
-            },
-            readCommandLine: targetPid => {
-              try { process.kill(targetPid, 0); return 'node sleeper.mjs'; } catch { return undefined; }
-            },
-            pidExists: targetPid => {
-              try { process.kill(targetPid, 0); return true; } catch { return false; }
-            },
+            readIdentity: targetPid => (alive(targetPid) ? 'node-strict-birth' : undefined),
+            readCommandLine: targetPid => (alive(targetPid) ? 'node sleeper.mjs' : undefined),
+            readPidNamespace: () => undefined,
+            pidExists: targetPid => alive(targetPid),
             sendSignal: (targetPid, sig) => {
               if (deny) throw Object.assign(new Error('fixture EPERM'), { code: 'EPERM' });
               process.kill(targetPid, sig);
