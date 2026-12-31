@@ -16,6 +16,7 @@ export const slackConfigSchema = z.object({
   version: z.literal(1),
   teamId: slackIdSchema,
   botUserId: slackIdSchema,
+  appId: slackIdSchema.optional(),
   botId: slackIdSchema.optional(),
   allowedUsers: z.array(slackIdSchema),
   admins: z.array(slackIdSchema),

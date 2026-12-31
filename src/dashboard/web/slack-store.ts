@@ -102,7 +102,8 @@ export function createSlackStore(api: SlackApi, canRead: () => boolean) {
       }
     })();
     inFlight = task;
-    void task.finally(() => { if (inFlight === task) inFlight = undefined; });
+    const clear = () => { if (inFlight === task) inFlight = undefined; };
+    void task.then(clear, clear);
     return task;
   };
 

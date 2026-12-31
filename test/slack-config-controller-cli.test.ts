@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'bun:test';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,8 +9,12 @@ import { allocateSlackCorePortRanges, SLACK_WEB_PROXY_RANGE_START } from '../src
 import { readSlackCredentials, slackConnectionKey } from '../src/im/slack/config/config.js';
 import { slackConfigId, slackConfigPath, slackRoot } from '../src/im/slack/config/discovery.js';
 import { commitSlackConfiguration } from '../src/im/slack/config/store.js';
+import { setSlackDesiredState } from '../src/im/slack/config/fleet-desired-state.js';
+import { writeSlackRuntime } from '../src/im/slack/config/runtime.js';
 import { startSlackControllerServer } from '../src/service/controller.js';
+import { SlackProcessRegistry } from '../src/service/process-registry.js';
 import { createSlackControllerClient } from '../src/plugin/slack/controller-contract.js';
+import { nativeGatewayProcessRuntime } from '../src/plugin/slack/process-evidence.js';
 import { runSlackSetup } from '../src/cli/slack/setup.js';
 import { run as runCliEntry } from '../src/cli/index.js';
 import SlackPluginDashboard from '../src/dashboard/index.js';
@@ -180,6 +185,321 @@ describe('Slack credentials, port range allocation, Controller HTTP API, Setup C
       expect(html).toContain('data-plugin-route="#/plugins/slack"');
       expect(html).toContain('Slack connections');
     } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('reclaims spawned children on post-spawn readIdentity / readCommandLine failures and refuses drain if a child stays alive', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'slack-reg-p22-'));
+    const livePids = new Set<number>();
+    const isAlive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      const root = slackRoot({ BOTMUX_SLACK_ROOT: join(tmp, 'slack') });
+      const workspace = join(tmp, 'ws');
+      const sleeper = join(tmp, 'sleeper.mjs');
+      mkdirSync(workspace, { recursive: true, mode: 0o700 });
+      writeFileSync(sleeper, 'setInterval(() => {}, 10000);\n', { mode: 0o600 });
+
+      const key = slackConnectionKey('T_P22', 'U_P22');
+      const file = slackConfigPath(key, root);
+      await commitSlackConfiguration({
+        file,
+        root,
+        expectedRaw: undefined,
+        credentials: { appToken: 'xapp-1-P22-1234567890', botToken: 'xoxb-P22-1234567890' },
+        value: {
+          version: 1,
+          teamId: 'T_P22',
+          botUserId: 'U_P22',
+          appId: 'A_P22',
+          allowedUsers: ['UADMIN'],
+          admins: ['UADMIN'],
+          groupSessionMode: 'per_thread',
+          displayName: 'P2-2 Bot',
+          appTokenEnv: 'SLACK_A',
+          botTokenEnv: 'SLACK_B',
+          managedCore: {
+            botId: 'local_slack_p22',
+            cli: 'codex',
+            backend: 'pty',
+            workingDirectory: workspace,
+            stateDir: join(file, '..', 'core-data'),
+            port: 19250,
+          },
+        },
+      });
+      const id = slackConfigId(file);
+      const hooks = { onSpawn: () => {}, onUnconfirmed: () => {} };
+
+      // Case 1: readIdentity -> undefined cleans up the spawned child immediately and drain() succeeds
+      for (const mode of ['readIdentity', 'readCommandLine'] as const) {
+        const signals: Array<[number, NodeJS.Signals]> = [];
+        let spawnedPid = 0;
+        const registry = new SlackProcessRegistry({
+          root,
+          runnerFile: sleeper,
+          shutdownTimeoutMs: 2_000,
+          killWaitMs: 1_000,
+          pollMs: 20,
+          spawn: (cmd, _args, opts) => {
+            const child = spawn(cmd, [sleeper], opts);
+            if (child.pid) {
+              spawnedPid = child.pid;
+              livePids.add(child.pid);
+            }
+            return child;
+          },
+          runtime: {
+            ...nativeGatewayProcessRuntime,
+            readIdentity: pid => (mode === 'readIdentity' ? undefined : nativeGatewayProcessRuntime.readIdentity(pid)),
+            readCommandLine: pid => (mode === 'readCommandLine' ? undefined : (nativeGatewayProcessRuntime.readCommandLine(pid) ?? 'node sleeper.mjs')),
+            sendSignal: (pid, sig) => {
+              signals.push([pid, sig]);
+              process.kill(pid, sig);
+            },
+          },
+        });
+        const outcome = await registry.runLifecycle('start', id, hooks);
+        expect(outcome.ok).toBe(false);
+        expect(outcome.reason).toBe('start_unconfirmed');
+        expect(spawnedPid).toBeGreaterThan(1);
+        expect(signals.some(([pid, sig]) => pid === spawnedPid && sig === 'SIGTERM')).toBe(true);
+        expect(isAlive(spawnedPid)).toBe(false);
+        livePids.delete(spawnedPid);
+        await registry.drain();
+      }
+
+      // Case 2: If post-spawn cleanup cannot kill the child (e.g. EPERM), drain() MUST reject instead of claiming success
+      let unkilledPid = 0;
+      const blockedRegistry = new SlackProcessRegistry({
+        root,
+        runnerFile: sleeper,
+        shutdownTimeoutMs: 80,
+        killWaitMs: 80,
+        pollMs: 20,
+        spawn: (cmd, _args, opts) => {
+          const child = spawn(cmd, [sleeper], opts);
+          if (child.pid) {
+            unkilledPid = child.pid;
+            livePids.add(child.pid);
+          }
+          return child;
+        },
+        runtime: {
+          ...nativeGatewayProcessRuntime,
+          readIdentity: () => undefined,
+          sendSignal: () => {
+            throw Object.assign(new Error('fixture EPERM'), { code: 'EPERM' });
+          },
+        },
+      });
+      const blockedStart = await blockedRegistry.runLifecycle('start', id, hooks);
+      expect(blockedStart.ok).toBe(false);
+      expect(blockedStart.reason).toBe('start_unconfirmed');
+      expect(isAlive(unkilledPid)).toBe(true);
+      await expect(blockedRegistry.drain()).rejects.toThrow('slack_drain_unconfirmed');
+      process.kill(unkilledPid, 'SIGKILL');
+      livePids.delete(unkilledPid);
+    } finally {
+      for (const pid of livePids) {
+        try { process.kill(pid, 'SIGKILL'); } catch { /* already dead */ }
+      }
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('normalizes EPERM signal failures into stop_unconfirmed without unhandledRejection under Bun and strict Node', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'slack-reg-p23-'));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    let childPid = 0;
+    try {
+      const root = slackRoot({ BOTMUX_SLACK_ROOT: join(tmp, 'slack') });
+      const workspace = join(tmp, 'ws');
+      const sleeper = join(tmp, 'sleeper.mjs');
+      mkdirSync(workspace, { recursive: true, mode: 0o700 });
+      writeFileSync(sleeper, 'setInterval(() => {}, 10000);\n', { mode: 0o600 });
+
+      const key = slackConnectionKey('T_P23', 'U_P23');
+      const file = slackConfigPath(key, root);
+      await commitSlackConfiguration({
+        file,
+        root,
+        expectedRaw: undefined,
+        credentials: { appToken: 'xapp-1-P23-1234567890', botToken: 'xoxb-P23-1234567890' },
+        value: {
+          version: 1,
+          teamId: 'T_P23',
+          botUserId: 'U_P23',
+          appId: 'A_P23',
+          allowedUsers: ['UADMIN'],
+          admins: ['UADMIN'],
+          groupSessionMode: 'per_thread',
+          displayName: 'P2-3 Bot',
+          appTokenEnv: 'SLACK_A',
+          botTokenEnv: 'SLACK_B',
+          managedCore: {
+            botId: 'local_slack_p23',
+            cli: 'codex',
+            backend: 'pty',
+            workingDirectory: workspace,
+            stateDir: join(file, '..', 'core-data'),
+            port: 19251,
+          },
+        },
+      });
+      const id = slackConfigId(file);
+      const botRoot = join(file, '..');
+      let denySignal = false;
+      const registry = new SlackProcessRegistry({
+        root,
+        runnerFile: sleeper,
+        startupTimeoutMs: 3_000,
+        shutdownTimeoutMs: 80,
+        killWaitMs: 80,
+        pollMs: 20,
+        spawn: (cmd, _args, opts) => {
+          const child = spawn(cmd, [sleeper], opts);
+          if (child.pid) {
+            childPid = child.pid;
+            const birth = 'birth-p23';
+            queueMicrotask(() => {
+              writeSlackRuntime(join(botRoot, 'runtime.json'), {
+                version: 1,
+                configId: id,
+                pid: child.pid!,
+                processStart: birth,
+                supervised: true,
+                phase: 'connected',
+                updatedAt: new Date().toISOString(),
+              }, root);
+            });
+          }
+          return child;
+        },
+        runtime: {
+          ...nativeGatewayProcessRuntime,
+          readIdentity: pid => {
+            try { process.kill(pid, 0); return 'birth-p23'; } catch { return undefined; }
+          },
+          readCommandLine: pid => {
+            try { process.kill(pid, 0); return 'node sleeper.mjs'; } catch { return undefined; }
+          },
+          pidExists: pid => {
+            try { process.kill(pid, 0); return true; } catch { return false; }
+          },
+          sendSignal: (pid, sig) => {
+            if (denySignal) throw Object.assign(new Error('fixture EPERM'), { code: 'EPERM' });
+            process.kill(pid, sig);
+          },
+        },
+      });
+      const hooks = { onSpawn: () => {}, onUnconfirmed: () => {} };
+      const started = await registry.runLifecycle('start', id, hooks);
+      expect(started.ok).toBe(true);
+
+      denySignal = true;
+      const stopped = await registry.runLifecycle('stop', id, hooks);
+      expect(stopped.ok).toBe(false);
+      expect(stopped.reason).toBe('stop_unconfirmed');
+
+      await setSlackDesiredState(id, 'stopped', root);
+      await registry.reconcile();
+      await new Promise(r => setTimeout(r, 50));
+      expect(unhandled).toEqual([]);
+
+      denySignal = false;
+      const cleanStop = await registry.runLifecycle('stop', id, hooks);
+      expect(cleanStop.ok).toBe(true);
+      await registry.drain();
+      expect(unhandled).toEqual([]);
+
+      // Verify under Node --unhandled-rejections=strict against the built runner bundle
+      const probeScript = join(tmp, 'node-strict-probe.mts');
+      writeFileSync(probeScript, `
+        import { spawn } from 'node:child_process';
+        import { join } from 'node:path';
+        import { slackConfigId, slackConfigPath, slackRoot } from ${JSON.stringify(join(process.cwd(), 'src/im/slack/config/discovery.ts'))};
+        import { slackConnectionKey } from ${JSON.stringify(join(process.cwd(), 'src/im/slack/config/config.ts'))};
+        import { writeSlackRuntime } from ${JSON.stringify(join(process.cwd(), 'src/im/slack/config/runtime.ts'))};
+        import { SlackProcessRegistry } from ${JSON.stringify(join(process.cwd(), 'src/service/process-registry.ts'))};
+        import { nativeGatewayProcessRuntime } from ${JSON.stringify(join(process.cwd(), 'src/plugin/slack/process-evidence.ts'))};
+
+        const root = slackRoot({ BOTMUX_SLACK_ROOT: ${JSON.stringify(root)} });
+        const file = slackConfigPath(slackConnectionKey('T_P23', 'U_P23'), root);
+        const id = slackConfigId(file);
+        const botRoot = join(file, '..');
+        const sleeper = ${JSON.stringify(sleeper)};
+        let pid = 0;
+        let deny = false;
+        const reg = new SlackProcessRegistry({
+          root,
+          runnerFile: sleeper,
+          startupTimeoutMs: 3000,
+          shutdownTimeoutMs: 60,
+          killWaitMs: 60,
+          pollMs: 15,
+          spawn: (cmd, _args, opts) => {
+            const c = spawn(cmd, [sleeper], opts);
+            pid = c.pid!;
+            queueMicrotask(() => writeSlackRuntime(join(botRoot, 'runtime.json'), {
+              version: 1, configId: id, pid, processStart: 'node-strict-birth', supervised: true, phase: 'connected', updatedAt: new Date().toISOString(),
+            }, root));
+            return c;
+          },
+          runtime: {
+            ...nativeGatewayProcessRuntime,
+            readIdentity: targetPid => {
+              try { process.kill(targetPid, 0); return 'node-strict-birth'; } catch { return undefined; }
+            },
+            readCommandLine: targetPid => {
+              try { process.kill(targetPid, 0); return 'node sleeper.mjs'; } catch { return undefined; }
+            },
+            pidExists: targetPid => {
+              try { process.kill(targetPid, 0); return true; } catch { return false; }
+            },
+            sendSignal: (targetPid, sig) => {
+              if (deny) throw Object.assign(new Error('fixture EPERM'), { code: 'EPERM' });
+              process.kill(targetPid, sig);
+            },
+          },
+        });
+        const hooks = { onSpawn: () => {}, onUnconfirmed: () => {} };
+        const s = await reg.runLifecycle('start', id, hooks);
+        if (!s.ok) process.exit(2);
+        deny = true;
+        const r = await reg.runLifecycle('stop', id, hooks);
+        if (r.ok || r.reason !== 'stop_unconfirmed') process.exit(3);
+        await reg.reconcile();
+        await new Promise(res => setTimeout(res, 40));
+        deny = false;
+        await reg.runLifecycle('stop', id, hooks);
+        await reg.drain();
+        try { if (pid > 1) process.kill(pid, 'SIGKILL'); } catch {}
+      `, { mode: 0o600 });
+      const probe = spawnSync('node', [
+        '--unhandled-rejections=strict',
+        '--import',
+        'tsx',
+        probeScript,
+      ], { cwd: process.cwd(), encoding: 'utf8' });
+      if (probe.status !== 0) {
+        throw new Error(`Node strict probe failed (${probe.status}): ${probe.stderr || probe.stdout}`);
+      }
+      expect(probe.status).toBe(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      if (childPid > 1) {
+        try { process.kill(childPid, 'SIGKILL'); } catch { /* already dead */ }
+      }
       rmSync(tmp, { recursive: true, force: true });
     }
   });

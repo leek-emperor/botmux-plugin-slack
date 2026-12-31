@@ -67,6 +67,13 @@ interface OwnedChild {
   attestation: NativeGatewayProcessAttestation;
 }
 
+interface UnattestedChild {
+  child: ChildProcess;
+  pid: number;
+  exited: boolean;
+  exitPromise: Promise<void>;
+}
+
 export interface SlackProcessRegistryOptions {
   root?: string;
   env?: NodeJS.ProcessEnv;
@@ -183,6 +190,7 @@ export class SlackProcessRegistry implements SlackDashboardHost {
   readonly root: string;
   private readonly runtime: NativeGatewayProcessRuntime;
   private readonly children = new Map<string, OwnedChild>();
+  private readonly unattestedChildren = new Set<UnattestedChild>();
   private readonly starts = new Map<string, Promise<SlackLifecycleOutcome>>();
   private readonly startHooks = new Map<string, Set<SlackLifecycleHooks>>();
   private readonly adopted = new Map<string, string>();
@@ -239,7 +247,7 @@ export class SlackProcessRegistry implements SlackDashboardHost {
     const cancel = (this.options.schedule ?? defaultSchedule)(() => {
       if (this.retries.get(entry.id) !== cancel) return;
       this.retries.delete(entry.id);
-      void this.reconcile();
+      void this.reconcile().catch(() => {});
     }, delay);
     this.retries.set(entry.id, cancel);
   }
@@ -317,7 +325,8 @@ export class SlackProcessRegistry implements SlackDashboardHost {
     if (this.reconciling) return this.reconciling;
     const task = this.reconcileNow();
     this.reconciling = task;
-    void task.finally(() => { if (this.reconciling === task) this.reconciling = undefined; });
+    const clear = () => { if (this.reconciling === task) this.reconciling = undefined; };
+    void task.then(clear, clear);
     return task;
   }
 
@@ -334,11 +343,11 @@ export class SlackProcessRegistry implements SlackDashboardHost {
     const entries = new Map(registry.entries.map(entry => [entry.id, entry]));
     for (const id of entries.keys()) this.known.add(id);
     const removed = [...this.known].filter(id => !entries.has(id));
-    await Promise.all(removed.map(async id => {
+    await Promise.allSettled(removed.map(async id => {
       this.cancelRetry(id);
       if (await this.stopUnknownEntry(id)) this.known.delete(id);
     }));
-    await Promise.all([...entries.values()].map(entry => this.reconcileOne(entry, desired)));
+    await Promise.allSettled([...entries.values()].map(entry => this.reconcileOne(entry, desired)));
   }
 
   private async stopUnknownEntry(id: string): Promise<boolean> {
@@ -359,8 +368,12 @@ export class SlackProcessRegistry implements SlackDashboardHost {
     this.stoppingGenerations.add(owned.generationId);
     try {
       const signal = (kind: NodeJS.Signals): boolean => {
-        const result = signalAttestedNativeGatewayProcess(owned.attestation, kind, this.runtime);
-        return result === 'signalled' || result === 'stale';
+        try {
+          const result = signalAttestedNativeGatewayProcess(owned.attestation, kind, this.runtime);
+          return result === 'signalled' || result === 'stale';
+        } catch {
+          return false;
+        }
       };
       if (this.inspectOwned(owned).status === 'exact' && !signal('SIGTERM')) return false;
       const deadline = this.now() + (this.options.shutdownTimeoutMs ?? 12_000);
@@ -372,13 +385,95 @@ export class SlackProcessRegistry implements SlackDashboardHost {
       while (this.inspectOwned(owned).status === 'exact' && this.now() < killDeadline) {
         await this.sleep(this.options.pollMs ?? 50);
       }
-      if (this.inspectOwned(owned).status === 'unverifiable') return false;
+      if (this.inspectOwned(owned).status !== 'stale') return false;
       if (this.children.get(id) === owned) this.children.delete(id);
       return true;
     } catch {
       return false;
     } finally {
       this.stoppingGenerations.delete(owned.generationId);
+    }
+  }
+
+  private trackSpawnedChild(child: ChildProcess, pid: number): UnattestedChild {
+    let resolveExit!: () => void;
+    const exitPromise = new Promise<void>(resolve => { resolveExit = resolve; });
+    const tracked: UnattestedChild = {
+      child,
+      pid,
+      exited: child.exitCode !== null || child.signalCode !== null,
+      exitPromise,
+    };
+    if (tracked.exited) {
+      resolveExit();
+      return tracked;
+    }
+    this.unattestedChildren.add(tracked);
+    child.once('exit', () => {
+      tracked.exited = true;
+      this.unattestedChildren.delete(tracked);
+      resolveExit();
+    });
+    return tracked;
+  }
+
+  private isUnattestedChildExited(tracked: UnattestedChild): boolean {
+    if (tracked.exited || tracked.child.exitCode !== null || tracked.child.signalCode !== null) {
+      tracked.exited = true;
+      this.unattestedChildren.delete(tracked);
+      return true;
+    }
+    try {
+      if (!this.runtime.pidExists(tracked.pid)) {
+        tracked.exited = true;
+        this.unattestedChildren.delete(tracked);
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  private signalUnattestedChild(tracked: UnattestedChild, kind: NodeJS.Signals): boolean {
+    if (this.isUnattestedChildExited(tracked)) return true;
+    try {
+      if (this.runtime.sendSignal) {
+        this.runtime.sendSignal(tracked.pid, kind);
+      } else if (typeof tracked.child.kill === 'function') {
+        tracked.child.kill(kind);
+      } else {
+        process.kill(tracked.pid, kind);
+      }
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ESRCH') {
+        tracked.exited = true;
+        this.unattestedChildren.delete(tracked);
+        return true;
+      }
+      return false;
+    }
+  }
+
+  private async cleanupUnattestedChild(tracked: UnattestedChild): Promise<boolean> {
+    try {
+      if (this.isUnattestedChildExited(tracked)) return true;
+      this.signalUnattestedChild(tracked, 'SIGTERM');
+      const termDeadline = this.now() + (this.options.shutdownTimeoutMs ?? 12_000);
+      while (!this.isUnattestedChildExited(tracked) && this.now() < termDeadline) {
+        await Promise.race([tracked.exitPromise, this.sleep(this.options.pollMs ?? 50)]);
+      }
+      if (!this.isUnattestedChildExited(tracked)) {
+        this.signalUnattestedChild(tracked, 'SIGKILL');
+        const killDeadline = this.now() + (this.options.killWaitMs ?? 5_000);
+        while (!this.isUnattestedChildExited(tracked) && this.now() < killDeadline) {
+          await Promise.race([tracked.exitPromise, this.sleep(this.options.pollMs ?? 50)]);
+        }
+      }
+      return this.isUnattestedChildExited(tracked);
+    } catch {
+      return this.isUnattestedChildExited(tracked);
     }
   }
 
@@ -513,10 +608,11 @@ export class SlackProcessRegistry implements SlackDashboardHost {
     }
     const task = this.startNow(entry, explicit);
     this.starts.set(entry.id, task);
-    void task.finally(() => {
+    const clear = () => {
       if (this.starts.get(entry.id) === task) this.starts.delete(entry.id);
       this.startHooks.delete(entry.id);
-    });
+    };
+    void task.then(clear, clear);
     return task;
   }
 
@@ -577,17 +673,34 @@ export class SlackProcessRegistry implements SlackDashboardHost {
     }
     const pid = child.pid;
     child.on('error', () => { /* recorded on close/reconcile */ });
-    const processStart = pid ? this.runtime.readIdentity(pid) : undefined;
-    const commandLine = pid ? this.runtime.readCommandLine(pid) : undefined;
-    if (!pid) return this.recordStartFailure(entry, previous);
-    if (!processStart || !commandLine) return failure('start_unconfirmed');
+    if (!pid || !Number.isSafeInteger(pid) || pid <= 1) {
+      return this.recordStartFailure(entry, previous);
+    }
+    const tracked = this.trackSpawnedChild(child, pid);
+    let processStart: string | undefined;
+    let commandLine: string | undefined;
+    let pidNamespace: string | undefined;
+    try {
+      processStart = this.runtime.readIdentity(pid);
+      commandLine = this.runtime.readCommandLine(pid);
+      pidNamespace = this.runtime.readPidNamespace(pid);
+    } catch {
+      await this.cleanupUnattestedChild(tracked);
+      this.notifyUnconfirmed(entry);
+      return failure('start_unconfirmed');
+    }
+    if (!processStart || !commandLine) {
+      await this.cleanupUnattestedChild(tracked);
+      this.notifyUnconfirmed(entry);
+      return failure('start_unconfirmed');
+    }
 
     const generationId = randomBytes(16).toString('hex');
     const attestation: NativeGatewayProcessAttestation = {
       pid,
       processStart,
       commandLine,
-      ...(this.runtime.readPidNamespace(pid) ? { pidNamespace: this.runtime.readPidNamespace(pid)! } : {}),
+      ...(pidNamespace ? { pidNamespace } : {}),
     };
     const state: ControllerState = {
       version: 1,
@@ -601,9 +714,10 @@ export class SlackProcessRegistry implements SlackDashboardHost {
     this.directGenerations.add(generationId);
     this.adopted.delete(entry.id);
     this.children.set(entry.id, owned);
+    this.unattestedChildren.delete(tracked);
     this.known.add(entry.id);
     child.once('exit', (code, signal) => {
-      void this.childExited(entry, owned, code, signal);
+      void this.childExited(entry, owned, code, signal).catch(() => {});
     });
     try {
       this.writeState(entry, state);
@@ -613,36 +727,41 @@ export class SlackProcessRegistry implements SlackDashboardHost {
     }
     this.notifySpawn(entry, pid);
 
-    const timeout = this.options.startupTimeoutMs ?? 60_000;
-    const deadline = this.now() + timeout;
-    let marked = false;
-    while (this.now() < deadline) {
-      if (this.draining) {
-        await this.stop(entry);
-        return failure('controller_draining');
-      }
-      if (this.children.get(entry.id) !== owned || this.inspect(this.readState(entry)).status !== 'exact') {
-        const latest = this.readState(entry);
-        return latest?.lastExitCode === SLACK_GATEWAY_NO_RESTART_EXIT_CODE
-          ? failure('configuration_or_state_unavailable')
-          : failure('start_unconfirmed');
-      }
-      try {
-        const runtime = readSlackRuntime(join(entry.botRoot, 'runtime.json'), this.root);
-        if (
-          runtime?.configId === entry.id
-          && runtime.pid === pid
-          && runtime.processStart === processStart
-          && ['starting', 'connected', 'reconnecting'].includes(runtime.phase)
-        ) {
-          return success('网关进程已启动并写入运行状态。');
+    try {
+      const timeout = this.options.startupTimeoutMs ?? 60_000;
+      const deadline = this.now() + timeout;
+      let marked = false;
+      while (this.now() < deadline) {
+        if (this.draining) {
+          await this.stop(entry);
+          return failure('controller_draining');
         }
-      } catch { /* wait until deadline */ }
-      if (!marked && timeout > 0 && this.now() + (this.options.pollMs ?? 50) >= deadline) {
-        marked = true;
-        this.notifyUnconfirmed(entry);
+        if (this.children.get(entry.id) !== owned || this.inspect(this.readState(entry)).status !== 'exact') {
+          const latest = this.readState(entry);
+          return latest?.lastExitCode === SLACK_GATEWAY_NO_RESTART_EXIT_CODE
+            ? failure('configuration_or_state_unavailable')
+            : failure('start_unconfirmed');
+        }
+        try {
+          const runtime = readSlackRuntime(join(entry.botRoot, 'runtime.json'), this.root);
+          if (
+            runtime?.configId === entry.id
+            && runtime.pid === pid
+            && runtime.processStart === processStart
+            && ['starting', 'connected', 'reconnecting'].includes(runtime.phase)
+          ) {
+            return success('网关进程已启动并写入运行状态。');
+          }
+        } catch { /* wait until deadline */ }
+        if (!marked && timeout > 0 && this.now() + (this.options.pollMs ?? 50) >= deadline) {
+          marked = true;
+          this.notifyUnconfirmed(entry);
+        }
+        await this.sleep(this.options.pollMs ?? 50);
       }
-      await this.sleep(this.options.pollMs ?? 50);
+    } catch {
+      this.notifyUnconfirmed(entry);
+      return failure('start_unconfirmed');
     }
     this.notifyUnconfirmed(entry);
     return failure('start_unconfirmed');
@@ -692,7 +811,7 @@ export class SlackProcessRegistry implements SlackDashboardHost {
     if (!this.draining && !this.stops.has(entry.id)) {
       if (state.nextAttemptAt !== undefined) this.scheduleRetry(entry, state);
       else if (code === SLACK_GATEWAY_NO_RESTART_EXIT_CODE) this.cancelRetry(entry.id);
-      else void this.reconcile();
+      else void this.reconcile().catch(() => {});
     }
   }
 
@@ -722,7 +841,8 @@ export class SlackProcessRegistry implements SlackDashboardHost {
     if (current) return current;
     const task = this.stopNow(entry, hooks);
     this.stops.set(entry.id, task);
-    void task.finally(() => { if (this.stops.get(entry.id) === task) this.stops.delete(entry.id); });
+    const clear = () => { if (this.stops.get(entry.id) === task) this.stops.delete(entry.id); };
+    void task.then(clear, clear);
     return task;
   }
 
@@ -731,25 +851,38 @@ export class SlackProcessRegistry implements SlackDashboardHost {
     hooks?: SlackLifecycleHooks,
   ): Promise<SlackLifecycleOutcome> {
     this.cancelRetry(entry.id);
+    const safeUnconfirmed = () => {
+      try { hooks?.onUnconfirmed(); } catch { /* isolated observer */ }
+    };
     let state: ControllerState | undefined;
-    try { state = this.readState(entry); } catch { return failure('stop_unconfirmed'); }
+    try { state = this.readState(entry); } catch { safeUnconfirmed(); return failure('stop_unconfirmed'); }
     if (!state?.gateway || !state.generationId) return success('连接已停止。');
-    const inspected = this.inspect(state);
+    let inspected: ReturnType<SlackProcessRegistry['inspect']>;
+    try {
+      inspected = this.inspect(state);
+    } catch {
+      safeUnconfirmed();
+      return failure('stop_unconfirmed');
+    }
     if (inspected.status === 'stale') return success('连接已停止。');
     if (inspected.status !== 'exact') {
-      hooks?.onUnconfirmed();
+      safeUnconfirmed();
       return failure('stop_unconfirmed');
     }
     const generationId = state.generationId;
     this.stoppingGenerations.add(generationId);
     try {
-      try { hooks?.onSpawn?.(state.gateway.pid); } catch { hooks?.onUnconfirmed(); }
+      try { hooks?.onSpawn?.(state.gateway.pid); } catch { safeUnconfirmed(); }
       const signal = (kind: NodeJS.Signals): boolean => {
-        const result = signalAttestedNativeGatewayProcess(inspected.attestation, kind, this.runtime);
-        return result === 'signalled' || result === 'stale';
+        try {
+          const result = signalAttestedNativeGatewayProcess(inspected.attestation, kind, this.runtime);
+          return result === 'signalled' || result === 'stale';
+        } catch {
+          return false;
+        }
       };
       if (!signal('SIGTERM')) {
-        hooks?.onUnconfirmed();
+        safeUnconfirmed();
         return failure('stop_unconfirmed');
       }
       const grace = this.options.shutdownTimeoutMs ?? 12_000;
@@ -759,7 +892,7 @@ export class SlackProcessRegistry implements SlackDashboardHost {
       }
       if (this.inspect(this.readState(entry)).status === 'exact') {
         if (!signal('SIGKILL')) {
-          hooks?.onUnconfirmed();
+          safeUnconfirmed();
           return failure('stop_unconfirmed');
         }
       }
@@ -769,7 +902,7 @@ export class SlackProcessRegistry implements SlackDashboardHost {
       }
       const final = this.inspect(this.readState(entry));
       if (final.status === 'exact' || final.status === 'unverifiable') {
-        hooks?.onUnconfirmed();
+        safeUnconfirmed();
         return failure('stop_unconfirmed');
       }
       try {
@@ -780,10 +913,13 @@ export class SlackProcessRegistry implements SlackDashboardHost {
           this.writeState(entry, latest);
         }
       } catch {
-        hooks?.onUnconfirmed();
+        safeUnconfirmed();
         return failure('stop_unconfirmed');
       }
       return success('网关进程已停止。');
+    } catch {
+      safeUnconfirmed();
+      return failure('stop_unconfirmed');
     } finally {
       this.stoppingGenerations.delete(generationId);
     }
@@ -811,10 +947,15 @@ export class SlackProcessRegistry implements SlackDashboardHost {
       if (this.children.get(id) !== owned) return true;
       return this.terminateDirect(id, owned);
     })));
+    const unattested = [...this.unattestedChildren];
+    results.push(...await Promise.allSettled(unattested.map(tracked => this.cleanupUnattestedChild(tracked))));
     results.push(...await Promise.allSettled([...this.stops.values()]));
-    if (results.some(result =>
-      result.status === 'rejected'
-      || (result.status === 'fulfilled' && (result.value === false || (typeof result.value === 'object' && result.value.ok === false))))) {
+    if (
+      this.unattestedChildren.size > 0
+      || results.some(result =>
+        result.status === 'rejected'
+        || (result.status === 'fulfilled' && (result.value === false || (typeof result.value === 'object' && result.value.ok === false))))
+    ) {
       throw new Error('slack_drain_unconfirmed');
     }
   }

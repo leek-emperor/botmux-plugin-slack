@@ -58,6 +58,7 @@ export function slackRestartSettingsFingerprint(config: SlackRuntimeConfig): str
   return createHash('sha256').update(JSON.stringify({
     teamId: config.teamId,
     botUserId: config.botUserId,
+    appId: config.appId,
     botId: config.botId,
     secretFile: config.secretFile,
     appTokenEnv: config.appTokenEnv,

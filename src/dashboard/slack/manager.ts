@@ -375,7 +375,8 @@ export class SlackDashboardManager {
       return outcome;
     })();
     this.completions.set(id, settled);
-    void settled.finally(() => { if (this.completions.get(id) === settled) this.completions.delete(id); });
+    const clear = () => { if (this.completions.get(id) === settled) this.completions.delete(id); };
+    void settled.then(clear, clear);
     void settled.catch(() => hooks.onUnconfirmed());
     const { lastFailure: _cleared, ...cleanRow } = row;
     return { ...cleanRow, operation: { ...op }, canStart: false, canStop: false, canRestart: false };

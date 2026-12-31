@@ -122,6 +122,7 @@ export async function runSlackCli(args: string[], options: {
       requireHost();
       let expectedTeamId: string | undefined;
       let expectedBotUserId: string | undefined;
+      let expectedAppId: string | undefined;
       let botRoot: string;
       let credentials: () => ReturnType<typeof readSlackCredentials>;
 
@@ -130,6 +131,7 @@ export async function runSlackCli(args: string[], options: {
         const config = readSlackConfiguration(resolve(values.config), root).config;
         expectedTeamId = config.teamId;
         expectedBotUserId = config.botUserId;
+        expectedAppId = config.appId;
         botRoot = dirname(slackConfigPath(slackConnectionKey(config.teamId, config.botUserId), root));
         credentials = () => readSlackCredentials(config, env);
       } else {
@@ -156,12 +158,14 @@ export async function runSlackCli(args: string[], options: {
         const botAuth = await verifySlackBotIdentity(options.request ?? fetch, credentials().botToken, options.signal);
         expectedTeamId = botAuth.teamId;
         expectedBotUserId = botAuth.botUserId;
+        expectedAppId = botAuth.appId;
         botRoot = dirname(slackConfigPath(slackConnectionKey(botAuth.teamId, botAuth.botUserId), root));
       }
 
       await runSlackIdentify({
         expectedTeamId,
         expectedBotUserId,
+        ...(expectedAppId ? { expectedAppId } : {}),
         credentials,
         botRoot,
         output: resolve(values.output),

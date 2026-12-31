@@ -129,9 +129,18 @@ export async function postSlackApi(
 export interface SlackBotAuthInfo {
   teamId: string;
   botUserId: string;
+  appId?: string;
   botId?: string;
   teamName?: string;
   botName?: string;
+}
+
+function validAuthId(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.trim().length > 0
+    && value.trim().length <= 256
+    && value.trim() !== '*'
+    && !/[\s\u0000-\u001f\u007f]/.test(value.trim());
 }
 
 export async function verifySlackBotIdentity(
@@ -143,12 +152,25 @@ export async function verifySlackBotIdentity(
   const teamId = typeof result.team_id === 'string' ? result.team_id.trim() : '';
   const botUserId = typeof result.user_id === 'string' ? result.user_id.trim() : '';
   const botId = typeof result.bot_id === 'string' && result.bot_id.trim() ? result.bot_id.trim() : undefined;
+  if (
+    (result.app_id !== undefined && !validAuthId(result.app_id))
+    || (result.api_app_id !== undefined && !validAuthId(result.api_app_id))
+    || (validAuthId(result.app_id) && validAuthId(result.api_app_id) && result.app_id.trim() !== result.api_app_id.trim())
+  ) {
+    throw new SlackRequestRejectedError(401, 'auth_test', 'invalid_auth_identity');
+  }
+  const rawAppId = validAuthId(result.app_id)
+    ? result.app_id.trim()
+    : validAuthId(result.api_app_id)
+      ? result.api_app_id.trim()
+      : undefined;
   if (!teamId || !botUserId || /[\s\u0000-\u001f\u007f]/.test(teamId) || /[\s\u0000-\u001f\u007f]/.test(botUserId)) {
     throw new SlackRequestRejectedError(401, 'auth_test', 'invalid_auth_identity');
   }
   return {
     teamId,
     botUserId,
+    ...(rawAppId ? { appId: rawAppId } : {}),
     ...(botId && !/[\s\u0000-\u001f\u007f]/.test(botId) ? { botId } : {}),
     ...(typeof result.team === 'string' && result.team.trim() ? { teamName: result.team.trim().slice(0, 128) } : {}),
     ...(typeof result.user === 'string' && result.user.trim() ? { botName: result.user.trim().slice(0, 128) } : {}),

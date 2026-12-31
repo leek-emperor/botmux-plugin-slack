@@ -1,12 +1,13 @@
 import { randomBytes } from 'node:crypto';
 import { verifySlackBotIdentity } from './http.js';
-import { isSlackId, isSlackTs } from './messages.js';
+import { doesSlackEnvelopeMatchIdentity, isSlackId, isSlackTs } from './messages.js';
 import { SlackStream, type SlackStreamOptions } from './transport.js';
 
 export interface SlackVerifiedIdentity {
   adminUserId: string;
   teamId: string;
   botUserId: string;
+  appId?: string;
   botId?: string;
   teamName?: string;
   verifiedAt: string;
@@ -19,7 +20,8 @@ export interface SlackIdentityChallengeOptions {
   botToken: () => string;
   expectedTeamId?: string;
   expectedBotUserId?: string;
-  onChallenge: (code: string, botInfo: { teamId: string; botUserId: string; teamName?: string; botName?: string }) => void;
+  expectedAppId?: string;
+  onChallenge: (code: string, botInfo: { teamId: string; botUserId: string; appId?: string; teamName?: string; botName?: string }) => void;
   timeoutMs?: number;
   signal?: AbortSignal;
   request?: typeof fetch;
@@ -35,6 +37,7 @@ export async function runSlackIdentityChallenge(
   options: SlackIdentityChallengeOptions,
 ): Promise<SlackVerifiedIdentity> {
   const { appToken, botToken, expectedTeamId, expectedBotUserId, onChallenge, signal, createStream } = options;
+  const { expectedAppId } = options;
   const timeoutMs = options.timeoutMs ?? 120_000;
   if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 120_000) {
     throw new Error('slack_identify_invalid_timeout');
@@ -42,6 +45,7 @@ export async function runSlackIdentityChallenge(
   if (
     (expectedTeamId !== undefined && !isSlackId(expectedTeamId))
     || (expectedBotUserId !== undefined && !isSlackId(expectedBotUserId))
+    || (expectedAppId !== undefined && !isSlackId(expectedAppId))
   ) {
     throw new Error('slack_identify_invalid_identity');
   }
@@ -93,14 +97,24 @@ export async function runSlackIdentityChallenge(
     if (
       (expectedTeamId !== undefined && botAuth.teamId !== expectedTeamId)
       || (expectedBotUserId !== undefined && botAuth.botUserId !== expectedBotUserId)
+      || (expectedAppId !== undefined && botAuth.appId !== undefined && botAuth.appId !== expectedAppId)
     ) {
       fail('slack_identify_invalid_identity');
       throw failure!;
     }
     checkActive();
+    const requiredAppId = expectedAppId ?? botAuth.appId;
+    let helloAppId: string | undefined;
 
     stream = (createStream ?? (settings => new SlackStream({ ...settings, request: options.request })))({
       appToken,
+      expectedAppId: () => requiredAppId,
+      onHello: info => {
+        helloAppId = info.appId;
+        if (requiredAppId && info.appId && info.appId !== requiredAppId) {
+          fail('slack_identify_invalid_identity');
+        }
+      },
       onState: state => {
         if (!started) return;
         if (state === 'connected' && !stopping) markConnected();
@@ -124,11 +138,24 @@ export async function runSlackIdentityChallenge(
         if (!isSlackId(userId) || userId === botAuth.botUserId || !isSlackId(channelId) || !isSlackTs(m.ts)) return;
         if (m.channel_type !== 'im' && !(m.channel_type === undefined && channelId.startsWith('D'))) return;
         if (typeof m.text !== 'string' || m.text.length > 64 * 1024 || m.text.trim() !== challenge) return;
+        if (
+          !doesSlackEnvelopeMatchIdentity(outer, {
+            teamId: botAuth.teamId,
+            botUserId: botAuth.botUserId,
+            ...(requiredAppId ? { appId: requiredAppId } : {}),
+          })
+          || (helloAppId && outer.api_app_id !== undefined && outer.api_app_id !== helloAppId)
+        ) {
+          fail('slack_identify_invalid_identity');
+          return;
+        }
+        const verifiedAppId = requiredAppId ?? (isSlackId(outer.api_app_id) ? outer.api_app_id : helloAppId);
         challenge = undefined;
         match({
           adminUserId: userId,
           teamId: botAuth.teamId,
           botUserId: botAuth.botUserId,
+          ...(verifiedAppId ? { appId: verifiedAppId } : {}),
           ...(botAuth.botId ? { botId: botAuth.botId } : {}),
           ...(botAuth.teamName ? { teamName: botAuth.teamName } : {}),
           verifiedAt: new Date().toISOString(),
@@ -150,16 +177,18 @@ export async function runSlackIdentityChallenge(
       Promise.resolve(onChallenge(code, {
         teamId: botAuth.teamId,
         botUserId: botAuth.botUserId,
+        ...(requiredAppId ? { appId: requiredAppId } : {}),
         ...(botAuth.teamName ? { teamName: botAuth.teamName } : {}),
         ...(botAuth.botName ? { botName: botAuth.botName } : {}),
       })),
       failed,
     ]);
-    checkActive();
     result = await Promise.race([matched, failed]);
     checkActive();
-  } catch {
-    fail('slack_identify_failed');
+  } catch (error) {
+    if (!failure) {
+      fail(error instanceof Error && error.message.startsWith('slack_identify_') ? error.message : 'slack_identify_failed');
+    }
   } finally {
     challenge = undefined;
     stopping = true;

@@ -148,6 +148,7 @@ async function runFencedChild() {
     version: 1,
     teamId,
     botUserId,
+    appId: 'A_FAKE_SLACK_APP',
     allowedUsers: ['U012345ADMIN'],
     admins: ['U012345ADMIN'],
     groupSessionMode: 'per_thread',
@@ -386,6 +387,7 @@ async function runFencedChild() {
       accepts_response_payload: false,
       payload: {
         team_id: teamId,
+        api_app_id: 'A_FAKE_SLACK_APP',
         event: {
           type: 'app_mention',
           channel_type: 'channel',

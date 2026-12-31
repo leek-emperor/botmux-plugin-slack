@@ -82,7 +82,12 @@ export class SlackBridge {
     }
     this.store = new SlackStateStore({
       file: options.stateFile,
-      binding: hash([this.initial.teamId, this.initial.botUserId, options.coreBinding]),
+      binding: hash([
+        this.initial.teamId,
+        this.initial.botUserId,
+        ...(this.initial.appId ? [this.initial.appId] : []),
+        options.coreBinding,
+      ]),
       write: options.write,
     });
     for (const task of Object.values(this.store.state.tasks)) {
@@ -97,7 +102,11 @@ export class SlackBridge {
   private policy(): SlackConfig {
     this.store.assertHealthy();
     const config = this.management?.policy() ?? parseSlackConfig(this.options.config());
-    if (config.teamId !== this.initial.teamId || config.botUserId !== this.initial.botUserId) {
+    if (
+      config.teamId !== this.initial.teamId
+      || config.botUserId !== this.initial.botUserId
+      || config.appId !== this.initial.appId
+    ) {
       throw new SlackHaltedError();
     }
     return config;

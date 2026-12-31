@@ -152,6 +152,7 @@ export async function runSlackDualConnectionIntegration({ coreCli, pluginRoot, p
       version: 1,
       teamId,
       botUserId,
+      appId: 'A_FAKE_SLACK_APP',
       allowedUsers: ['U0000ADMIN'],
       admins: ['U0000ADMIN'],
       groupSessionMode: 'per_thread',
@@ -349,6 +350,7 @@ export async function runSlackDualConnectionIntegration({ coreCli, pluginRoot, p
         accepts_response_payload: false,
         payload: {
           team_id: connection.teamId,
+          api_app_id: 'A_FAKE_SLACK_APP',
           event: {
             type: 'message',
             channel_type: 'im',

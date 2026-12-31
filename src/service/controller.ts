@@ -378,9 +378,11 @@ export async function startSlackControllerServer(
     } catch {
       throw new Error('slack_controller_descriptor_unavailable');
     }
-    const interval = setInterval(() => { void controller.registry.reconcile(); }, options.reconcileIntervalMs ?? 1_000);
+    const interval = setInterval(() => {
+      void controller.registry.reconcile().catch(() => {});
+    }, options.reconcileIntervalMs ?? 1_000);
     interval.unref?.();
-    void controller.registry.reconcile();
+    void controller.registry.reconcile().catch(() => {});
     let closing: Promise<void> | undefined;
     return {
       controller,

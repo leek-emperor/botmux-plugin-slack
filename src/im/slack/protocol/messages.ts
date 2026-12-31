@@ -46,10 +46,45 @@ export function unescapeSlackText(text: string): string {
 }
 
 /**
+ * Verify that an outer Socket Mode `events_api` envelope belongs to the expected
+ * workspace AND Slack App installation (`api_app_id` and `authorizations`),
+ * preventing cross-app token confusion within the same workspace.
+ */
+export function doesSlackEnvelopeMatchIdentity(
+  envelope: Record<string, unknown>,
+  identity: SlackIdentity,
+): boolean {
+  const outerTeamId = envelope.team_id;
+  if (outerTeamId !== undefined && outerTeamId !== identity.teamId) return false;
+
+  const outerAppId = envelope.api_app_id;
+  if (outerAppId !== undefined && !validId(outerAppId)) return false;
+  if (identity.appId !== undefined && outerAppId !== identity.appId) return false;
+
+  const authorizations = envelope.authorizations;
+  if (authorizations !== undefined) {
+    if (!Array.isArray(authorizations)) return false;
+    const entriesWithUser = authorizations.filter(
+      (entry): entry is Record<string, unknown> =>
+        Boolean(entry && typeof entry === 'object' && !Array.isArray(entry) && (entry as Record<string, unknown>).user_id !== undefined),
+    );
+    if (entriesWithUser.length > 0) {
+      const matchesBot = entriesWithUser.some(
+        entry =>
+          entry.user_id === identity.botUserId
+          && (entry.team_id === undefined || entry.team_id === identity.teamId),
+      );
+      if (!matchesBot) return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Normalize an authenticated Socket Mode `events_api` payload.
  *
  * Returns undefined for self/bot messages, message edits/deletes, channel join/leave
- * notices, foreign-team payloads, and unmentioned channel messages.
+ * notices, foreign-team or foreign-app payloads, and unmentioned channel messages.
  */
 export function normalizeSlackEventPayload(
   payload: unknown,
@@ -57,8 +92,7 @@ export function normalizeSlackEventPayload(
 ): SlackInboundMessage | undefined {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return undefined;
   const envelope = payload as Record<string, unknown>;
-  const outerTeamId = envelope.team_id;
-  if (outerTeamId !== undefined && outerTeamId !== identity.teamId) return undefined;
+  if (!doesSlackEnvelopeMatchIdentity(envelope, identity)) return undefined;
 
   const rawEvent = envelope.event;
   if (!rawEvent || typeof rawEvent !== 'object' || Array.isArray(rawEvent)) return undefined;

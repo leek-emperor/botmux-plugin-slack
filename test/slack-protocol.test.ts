@@ -114,6 +114,27 @@ describe('Slack protocol normalization & mention parsing', () => {
       event: { type: 'message', subtype: 'file_share', channel_type: 'im', channel: 'D1', user: 'U1', text: '', ts: '1700000001.000100' },
     }, identity);
     expect(fileOnly?.msgType).toBe('unsupported');
+
+    const appScopedIdentity = { ...identity, appId: 'A0123APPB' };
+    expect(normalizeSlackEventPayload({
+      team_id: 'T0123TEAM',
+      api_app_id: 'A0123APPA',
+      event: { type: 'message', channel_type: 'im', channel: 'D_APPA', user: 'U1', text: 'wrong app dm', ts: '1700000003.000100' },
+    }, appScopedIdentity)).toBeUndefined();
+    expect(normalizeSlackEventPayload({
+      team_id: 'T0123TEAM',
+      event: { type: 'message', channel_type: 'im', channel: 'D_APPA', user: 'U1', text: 'missing api_app_id', ts: '1700000004.000100' },
+    }, appScopedIdentity)).toBeUndefined();
+    expect(normalizeSlackEventPayload({
+      team_id: 'T0123TEAM',
+      api_app_id: 'A0123APPB',
+      event: { type: 'message', channel_type: 'im', channel: 'D_APPB', user: 'U1', text: 'same app dm', ts: '1700000005.000100' },
+    }, appScopedIdentity)?.text).toBe('same app dm');
+    expect(normalizeSlackEventPayload({
+      team_id: 'T0123TEAM',
+      authorizations: [{ team_id: 'T0123TEAM', user_id: 'U_OTHER_BOT', is_bot: true }],
+      event: { type: 'message', channel_type: 'im', channel: 'D_APPA', user: 'U1', text: 'wrong authorization bot', ts: '1700000006.000100' },
+    }, identity)).toBeUndefined();
   });
 
   it('parses Slack user mentions and command prefixes cleanly', () => {
@@ -195,6 +216,7 @@ describe('Slack Web API HTTP classification & Outbound chunking', () => {
         ok: true,
         team_id: 'T0123TEAM',
         user_id: 'U0123BOT',
+        app_id: 'A0123APP',
         bot_id: 'B0123BOT',
         team: 'Acme Dev',
       })) as unknown as typeof fetch,
@@ -203,9 +225,21 @@ describe('Slack Web API HTTP classification & Outbound chunking', () => {
     expect(authInfo).toEqual({
       teamId: 'T0123TEAM',
       botUserId: 'U0123BOT',
+      appId: 'A0123APP',
       botId: 'B0123BOT',
       teamName: 'Acme Dev',
     });
+
+    await expect(verifySlackBotIdentity(
+      (async () => Response.json({
+        ok: true,
+        team_id: 'T0123TEAM',
+        user_id: 'U0123BOT',
+        app_id: 'A0123APPA',
+        api_app_id: 'A0123APPB',
+      })) as unknown as typeof fetch,
+      'xoxb-conflict',
+    )).rejects.toBeInstanceOf(SlackRequestRejectedError);
   });
 
   it('redacts local URLs, splits UTF-8 safely, and requires server ts receipt on chat.postMessage', async () => {
@@ -351,5 +385,98 @@ describe('Slack Socket Mode transport & Identity challenge', () => {
     expect(verified.adminUserId).toBe('U0123ADMIN');
     expect(verified.teamId).toBe('T0123TEAM');
     expect(verified.botUserId).toBe('U0123BOT');
+  });
+
+  it('rejects cross-app token pairing within the same Slack workspace (mismatched api_app_id, hello app_id, or authorizations)', async () => {
+    // 1. Bot auth.test returns app_id A_APP_B, while App-A Socket Mode delivers DM envelope for A_APP_A
+    let cb1!: Parameters<NonNullable<Parameters<typeof runSlackIdentityChallenge>[0]['createStream']>>[0];
+    await expect(runSlackIdentityChallenge({
+      appToken: () => 'xapp-1-APPA-1234567890',
+      botToken: () => 'xoxb-BOTB-1234567890',
+      request: (async () => Response.json({
+        ok: true,
+        team_id: 'T0123TEAM',
+        user_id: 'U_BOT_B',
+        bot_id: 'B_BOT_B',
+        app_id: 'A_APP_B',
+      })) as unknown as typeof fetch,
+      onChallenge: code => {
+        queueMicrotask(async () => {
+          await cb1.onMessage({
+            team_id: 'T0123TEAM',
+            api_app_id: 'A_APP_A',
+            event: { type: 'message', channel_type: 'im', channel: 'D_APPA', user: 'U_HUMAN', text: code, ts: '1700000002.000100' },
+          });
+        });
+      },
+      createStream: opts => {
+        cb1 = opts;
+        let resolveLoop!: () => void;
+        return {
+          start: () => {
+            queueMicrotask(() => opts.onState?.('connected'));
+            return new Promise<void>(r => { resolveLoop = r; });
+          },
+          stop: async () => { resolveLoop?.(); },
+        };
+      },
+    })).rejects.toThrow('slack_identify_invalid_identity');
+
+    // 2. Socket Mode hello announces connection_info.app_id = A_APP_A while Bot auth.test has A_APP_B
+    await expect(runSlackIdentityChallenge({
+      appToken: () => 'xapp-1-APPA-1234567890',
+      botToken: () => 'xoxb-BOTB-1234567890',
+      request: (async () => Response.json({
+        ok: true,
+        team_id: 'T0123TEAM',
+        user_id: 'U_BOT_B',
+        app_id: 'A_APP_B',
+      })) as unknown as typeof fetch,
+      onChallenge: () => {},
+      createStream: opts => {
+        let resolveLoop!: () => void;
+        return {
+          start: () => {
+            queueMicrotask(() => opts.onHello?.({ appId: 'A_APP_A' }));
+            return new Promise<void>(r => { resolveLoop = r; });
+          },
+          stop: async () => { resolveLoop?.(); },
+        };
+      },
+    })).rejects.toThrow('slack_identify_invalid_identity');
+
+    // 3. Even when Bot auth.test omits app_id, mismatched authorizations[].user_id (U_BOT_A !== U_BOT_B) is rejected
+    let cb3!: Parameters<NonNullable<Parameters<typeof runSlackIdentityChallenge>[0]['createStream']>>[0];
+    await expect(runSlackIdentityChallenge({
+      appToken: () => 'xapp-1-APPA-1234567890',
+      botToken: () => 'xoxb-BOTB-1234567890',
+      request: (async () => Response.json({
+        ok: true,
+        team_id: 'T0123TEAM',
+        user_id: 'U_BOT_B',
+        bot_id: 'B_BOT_B',
+      })) as unknown as typeof fetch,
+      onChallenge: code => {
+        queueMicrotask(async () => {
+          await cb3.onMessage({
+            team_id: 'T0123TEAM',
+            api_app_id: 'A_APP_A',
+            authorizations: [{ team_id: 'T0123TEAM', user_id: 'U_BOT_A', is_bot: true }],
+            event: { type: 'message', channel_type: 'im', channel: 'D_APPA', user: 'U_HUMAN', text: code, ts: '1700000003.000100' },
+          });
+        });
+      },
+      createStream: opts => {
+        cb3 = opts;
+        let resolveLoop!: () => void;
+        return {
+          start: () => {
+            queueMicrotask(() => opts.onState?.('connected'));
+            return new Promise<void>(r => { resolveLoop = r; });
+          },
+          stop: async () => { resolveLoop?.(); },
+        };
+      },
+    })).rejects.toThrow('slack_identify_invalid_identity');
   });
 });

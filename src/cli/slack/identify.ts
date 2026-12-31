@@ -11,6 +11,7 @@ import type { SlackCredentials } from '../../im/slack/protocol/types.js';
 export interface SlackIdentifyInput {
   expectedTeamId?: string;
   expectedBotUserId?: string;
+  expectedAppId?: string;
   credentials: () => SlackCredentials;
   botRoot: string;
   output: string;
@@ -153,7 +154,7 @@ export async function runSlackIdentify(
   input: SlackIdentifyInput,
   deps: SlackIdentifyDeps = {},
 ): Promise<SlackVerifiedIdentity> {
-  const { expectedTeamId, expectedBotUserId, credentials, botRoot, onChallenge, signal } = input;
+  const { expectedTeamId, expectedBotUserId, expectedAppId, credentials, botRoot, onChallenge, signal } = input;
   const timeoutMs = input.timeoutMs ?? 120_000;
   if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 120_000) {
     throw new Error('slack_identify_invalid_timeout');
@@ -181,6 +182,7 @@ export async function runSlackIdentify(
           botToken: () => credentials().botToken,
           ...(expectedTeamId ? { expectedTeamId } : {}),
           ...(expectedBotUserId ? { expectedBotUserId } : {}),
+          ...(expectedAppId ? { expectedAppId } : {}),
           onChallenge,
           signal,
           timeoutMs: Math.max(1, Math.ceil(deadline - performance.now())),

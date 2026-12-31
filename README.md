@@ -34,13 +34,7 @@ Create a Slack App at `https://api.slack.com/apps` for your workspace before run
 
 Requires **Botmux >= 3.86.0** (for native `hc` / `pty` / `tmux` managed-core backend support).
 
-Once listed in `botmux-ai/plugin-market`, install from Botmux:
-
-```bash
-botmux plugin install slack
-```
-
-Or install directly from the verified GitHub Release (automatically checks the `.tgz.sha512` SRI sidecar and GitHub asset digest):
+Install from the Botmux Dashboard Plugin Market (`#/plugins` → **Slack**), or install directly from the verified GitHub Release via CLI (automatically checks the `.tgz.sha512` SRI sidecar and GitHub asset digest):
 
 ```bash
 botmux plugin install github:leek-emperor/botmux-plugin-slack

@@ -21,6 +21,7 @@ export interface SlackInboundMessage {
 export interface SlackIdentity {
   teamId: string;
   botUserId: string;
+  appId?: string;
   botId?: string;
 }
 

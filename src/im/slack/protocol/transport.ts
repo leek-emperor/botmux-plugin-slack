@@ -10,6 +10,7 @@ type SocketFactory = (url: string, options: ClientOptions) => SlackSocket;
 
 export interface SlackStreamOptions {
   appToken: () => string;
+  expectedAppId?: () => string | undefined;
   /** Resolves after durable admission, NOT after a CLI result. */
   onMessage: (payload: unknown) => unknown | Promise<unknown>;
   request?: typeof fetch;
@@ -18,6 +19,7 @@ export interface SlackStreamOptions {
   random?: () => number;
   watchdogMs?: number;
   pingIntervalMs?: number;
+  onHello?: (info: { appId?: string }) => void;
   onState?: (state: 'connecting' | 'connected' | 'backoff' | 'stopped' | 'halted') => void;
 }
 
@@ -157,6 +159,7 @@ export class SlackStream {
       const pingMs = this.options.pingIntervalMs ?? 30_000;
       let closing = false;
       let helloReceived = false;
+      let socketAppId: string | undefined;
       let exitKind: 'closed' | 'refresh' = 'closed';
       let pending = 0;
       let fatal: Error | undefined;
@@ -245,6 +248,21 @@ export class SlackStream {
 
         if (frame.type === 'hello') {
           if (!helloReceived) {
+            const connInfo = frame.connection_info;
+            if (connInfo && typeof connInfo === 'object' && !Array.isArray(connInfo)) {
+              const rawAppId = (connInfo as Record<string, unknown>).app_id;
+              if (typeof rawAppId === 'string' && rawAppId.trim()) {
+                socketAppId = rawAppId.trim();
+              }
+            }
+            let expectedAppId: string | undefined;
+            try { expectedAppId = this.options.expectedAppId?.(); } catch { /* ignore */ }
+            if (expectedAppId && socketAppId && socketAppId !== expectedAppId) {
+              finish(new SlackRequestRejectedError(401, 'socket_open', 'mismatched_app_id'));
+              return;
+            }
+            try { this.options.onHello?.({ ...(socketAppId ? { appId: socketAppId } : {}) }); } catch { /* telemetry */ }
+            if (closing) return;
             helloReceived = true;
             watchdog(idleMs);
             onReady();
@@ -275,11 +293,23 @@ export class SlackStream {
           return;
         }
 
+        const payload = frame.payload;
+        if (
+          socketAppId
+          && payload
+          && typeof payload === 'object'
+          && !Array.isArray(payload)
+          && (payload as Record<string, unknown>).api_app_id !== undefined
+          && (payload as Record<string, unknown>).api_app_id !== socketAppId
+        ) {
+          send(slackAck(envelopeId));
+          return;
+        }
+
         if (++pending > 128) {
           finish(new Error('slack_admission_backpressure'));
           return;
         }
-        const payload = frame.payload;
         lane = lane.then(async () => {
           if (fatal) return;
           try {

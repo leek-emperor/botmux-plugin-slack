@@ -25,6 +25,7 @@ export function createSlackGateway(options: Omit<SlackBridgeOptions, 'reply'> & 
   });
   const stream = new SlackStream({
     appToken: () => credentials().appToken,
+    expectedAppId: () => config.appId,
     request: options.request,
     socketFactory: options.socketFactory,
     onMessage: payload => bridge.receive(payload),
