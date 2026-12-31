@@ -32,16 +32,18 @@ Create a Slack App at `https://api.slack.com/apps` for your workspace before run
 
 ## Installation & Pairing
 
-Once published in `botmux-ai/plugin-market`, install from Botmux:
+Requires **Botmux >= 3.86.0** (for native `hc` / `pty` / `tmux` managed-core backend support).
+
+Once listed in `botmux-ai/plugin-market`, install from Botmux:
 
 ```bash
 botmux plugin install slack
 ```
 
-Or install from a verified release tarball and `.tgz.sha512` sidecar:
+Or install directly from the verified GitHub Release (automatically checks the `.tgz.sha512` SRI sidecar and GitHub asset digest):
 
 ```bash
-botmux plugin install-verified ./botmux-plugin-slack-0.1.0.tgz --integrity-file ./botmux-plugin-slack-0.1.0.tgz.sha512
+botmux plugin install github:leek-emperor/botmux-plugin-slack
 ```
 
 Run interactive pairing on your host terminal (tokens are read without echo and stored in a `0600` private secret file under `~/.botmux/slack`):
